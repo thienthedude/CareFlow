@@ -1,0 +1,145 @@
+name: CareFlow CI
+
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  code-hygiene:
+    name: Hygiene, Security & JS Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify security, architecture boundaries and JSON validity
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re, sys
+
+          root = pathlib.Path('.')
+          errors = []
+          secret_re = re.compile(r'(AIza[0-9A-Za-z\-_]{20,}|sk-[0-9A-Za-z]{20,}|BEGIN (RSA|PRIVATE) KEY)')
+          forbidden_re = re.compile(r'(RoomToRentRadar|CosmosDb|Appium)', re.I)
+
+          for p in root.rglob('*'):
+              if not p.is_file():
+                  continue
+              if any(seg in p.parts for seg in ('.git', 'bin', 'obj', 'node_modules')):
+                  continue
+              if p.name == 'ci.yml':
+                  continue
+              if p.suffix.lower() in ('.cs', '.cshtml', '.js', '.css', '.json', '.sql', '.md', '.yml', '.yaml', '.bat'):
+                  txt = p.read_text(encoding='utf-8', errors='ignore')
+                  if secret_re.search(txt):
+                      errors.append(f'Secret pattern detected in {p}')
+                  if forbidden_re.search(txt):
+                      errors.append(f'Forbidden legacy token detected in {p}')
+                  if p.suffix.lower() == '.json' and 'medilich/src' in p.as_posix():
+                      try:
+                          json.loads(txt)
+                      except Exception as ex:
+                          errors.append(f'Invalid JSON in {p}: {ex}')
+
+          for sub in ('medilich/src/CareFlow.Web/Controllers', 'medilich/src/CareFlow.Web/Api'):
+              sp = root / sub
+              if sp.exists():
+                  for cs in sp.rglob('*.cs'):
+                      txt = cs.read_text(encoding='utf-8', errors='ignore')
+                      if 'CareFlowDbContext' in txt or 'Microsoft.EntityFrameworkCore' in txt:
+                          errors.append(f'Layer violation in {cs}: DbContext/EF Core reference')
+
+          if errors:
+              for e in errors:
+                  print('ERROR:', e)
+              sys.exit(1)
+          print('Hygiene, security and architecture checks passed.')
+          PY
+
+      - name: Validate JavaScript syntax
+        run: |
+          JS_DIR="medilich/src/CareFlow.Web/wwwroot/js"
+          if [ -d "$JS_DIR" ]; then
+            shopt -s nullglob
+            files=("$JS_DIR"/*.js)
+            for f in "${files[@]}"; do
+              node --check "$f"
+              echo "JS OK: $f"
+            done
+          else
+            echo "No web JS files yet on this branch."
+          fi
+
+  build-and-test:
+    name: .NET 10 Build & Automated Tests
+    runs-on: ubuntu-latest
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('medilich/**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Progressive Layer Build & Tests
+        run: |
+          DOMAIN="medilich/src/CareFlow.Domain/CareFlow.Domain.csproj"
+          APP="medilich/src/CareFlow.Application/CareFlow.Application.csproj"
+          INFRA="medilich/src/CareFlow.Infrastructure/CareFlow.Infrastructure.csproj"
+          WEB="medilich/src/CareFlow.Web/CareFlow.Web.csproj"
+          CHECKS="medilich/tests/CareFlow.Checks/CareFlow.Checks.csproj"
+          TESTS="medilich/tests/CareFlow.Tests/CareFlow.Tests.csproj"
+
+          if [ -f "$DOMAIN" ] && [ -f "$APP" ] && [ -f "$INFRA" ] && [ -f "$WEB" ] && [ -f "$CHECKS" ] && [ -f "$TESTS" ]; then
+            echo "==> Building full CareFlow solution (.slnx Debug/Release & .sln Debug)"
+            dotnet build medilich/CareFlow.slnx -c Debug -m:1 -nr:false
+            dotnet build medilich/CareFlow.slnx -c Release --no-restore -m:1 -nr:false
+            dotnet build medilich/CareFlow.sln -c Debug --no-restore -m:1 -nr:false
+          elif [ -f "$WEB" ]; then
+            echo "==> Building CareFlow.Web (+ Domain, Application, Infrastructure)"
+            dotnet build "$WEB" -c Debug -m:1 -nr:false
+          elif [ -f "$INFRA" ]; then
+            echo "==> Building CareFlow.Infrastructure (+ Domain, Application)"
+            dotnet build "$INFRA" -c Debug -m:1 -nr:false
+          elif [ -f "$APP" ]; then
+            echo "==> Building CareFlow.Application (+ Domain)"
+            dotnet build "$APP" -c Debug -m:1 -nr:false
+          elif [ -f "$DOMAIN" ]; then
+            echo "==> Building CareFlow.Domain"
+            dotnet build "$DOMAIN" -c Debug -m:1 -nr:false
+          else
+            echo "==> Bootstrap repository commit (no .csproj yet)."
+          fi
+
+          if [ -f "$CHECKS" ]; then
+            echo "==> Running CareFlow.Checks"
+            dotnet run --project "$CHECKS" -c Debug
+          fi
+
+          if [ -f "$TESTS" ]; then
+            echo "==> Running CareFlow.Tests"
+            dotnet test "$TESTS" -c Debug -m:1 -nr:false --verbosity normal
+          fi
